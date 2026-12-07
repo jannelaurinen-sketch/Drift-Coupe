@@ -1,0 +1,912 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Drift Coupe</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+// ====================================================================
+//  DRIFT COUPE – punainen takavetoinen coupe vs. keltainen V8-haastaja
+// ====================================================================
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W = 800, H = 450, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+}
+window.addEventListener('resize', resize); resize();
+
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const wrap = a => { a = (a + Math.PI) % TAU; if (a < 0) a += TAU; return a - Math.PI; };
+const rnd = (a, b) => a + Math.random() * (b - a);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('dc_' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('dc_' + k, JSON.stringify(v)); } catch (e) {} }
+};
+
+// ---------------------------------------------------------------- input
+const keys = {};
+let touches = [], taps = [], mouseDown = false;
+window.addEventListener('keydown', e => { keys[e.code] = true; initAudio(); if (e.code === 'Escape' || e.code === 'KeyP') onBack(); });
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+function updTouches(e) { touches = []; for (const t of e.touches) touches.push({ x: t.clientX, y: t.clientY }); }
+cv.addEventListener('touchstart', e => { e.preventDefault(); initAudio(); updTouches(e); for (const t of e.changedTouches) taps.push({ x: t.clientX, y: t.clientY }); }, { passive: false });
+cv.addEventListener('touchmove', e => { e.preventDefault(); updTouches(e); }, { passive: false });
+cv.addEventListener('touchend', e => { e.preventDefault(); updTouches(e); }, { passive: false });
+cv.addEventListener('touchcancel', e => { updTouches(e); });
+cv.addEventListener('mousedown', e => { initAudio(); mouseDown = true; touches = [{ x: e.clientX, y: e.clientY }]; taps.push({ x: e.clientX, y: e.clientY }); });
+window.addEventListener('mousemove', e => { if (mouseDown) touches = [{ x: e.clientX, y: e.clientY }]; });
+window.addEventListener('mouseup', () => { mouseDown = false; touches = []; });
+
+function ctrlButtons(mode) {
+  const s = Math.min(W, H), r = s * 0.105, m = r * 1.3;
+  const b = [
+    { id: 'left', x: m, y: H - m, r },
+    { id: 'right', x: m + r * 2.45, y: H - m, r },
+    { id: 'gas', x: W - m, y: H - m, r: r * 1.12 },
+    { id: 'brake', x: W - m - r * 2.5, y: H - m, r }
+  ];
+  if (mode === 'race') b.push({ id: 'hand', x: W - m, y: H - m - r * 2.45, r: r * 0.92 });
+  return b;
+}
+function readControls(btns) {
+  const p = {};
+  for (const b of btns) for (const t of touches) if (Math.hypot(t.x - b.x, t.y - b.y) < b.r * 1.25) p[b.id] = true;
+  if (keys.ArrowLeft || keys.KeyA) p.left = true;
+  if (keys.ArrowRight || keys.KeyD) p.right = true;
+  if (keys.ArrowUp || keys.KeyW) p.gas = true;
+  if (keys.ArrowDown || keys.KeyS) p.brake = true;
+  if (keys.Space) p.hand = true;
+  return p;
+}
+function drawButtons(btns, p, labels) {
+  ctx.save();
+  for (const b of btns) {
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU);
+    ctx.fillStyle = p[b.id] ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.16)'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.stroke();
+    const lab = labels[b.id] || ''; const lines = lab.split('\n');
+    const big = lines.length === 1 && lab.length <= 2;
+    const fs = big ? b.r * 0.75 : b.r * 0.3;
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = 'bold ' + Math.round(fs) + 'px sans-serif';
+    lines.forEach((l, k) => ctx.fillText(l, b.x, b.y + (k - (lines.length - 1) / 2) * fs * 1.15));
+  }
+  ctx.restore();
+}
+function hitTap(x, y, w, h) {
+  for (const t of taps) if (t.x >= x && t.x <= x + w && t.y >= y && t.y <= y + h) { taps.length = 0; return true; }
+  return false;
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function uiBtn(x, y, w, h, label, sub, cb) {
+  ctx.save();
+  roundRect(x, y, w, h, Math.min(14, h * 0.2)); ctx.fillStyle = 'rgba(15,15,25,0.88)'; ctx.fill();
+  ctx.strokeStyle = '#ffcc00'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold ' + Math.round(h * 0.33) + 'px sans-serif';
+  ctx.fillText(label, x + w / 2, y + h * (sub ? 0.37 : 0.5));
+  if (sub) { ctx.font = Math.round(h * 0.21) + 'px sans-serif'; ctx.fillStyle = '#bbb'; ctx.fillText(sub, x + w / 2, y + h * 0.74); }
+  ctx.restore();
+  if (hitTap(x, y, w, h)) { cb(); return true; }
+  return false;
+}
+function txt(s, x, y, size, col, align, bold) {
+  ctx.font = (bold === false ? '' : 'bold ') + Math.round(size) + 'px sans-serif';
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillText(s, x + 2, y + 2);
+  ctx.fillStyle = col || '#fff'; ctx.fillText(s, x, y);
+}
+
+// ---------------------------------------------------------------- audio
+let AC = null, eng = null, engGain = null, scrGain = null, noiseBuf = null, engLP = null;
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    eng = AC.createOscillator(); eng.type = 'sawtooth'; eng.frequency.value = 50;
+    engLP = AC.createBiquadFilter(); engLP.type = 'lowpass'; engLP.frequency.value = 700;
+    engGain = AC.createGain(); engGain.gain.value = 0;
+    eng.connect(engLP); engLP.connect(engGain); engGain.connect(AC.destination); eng.start();
+    const len = AC.sampleRate; noiseBuf = AC.createBuffer(1, len, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const scr = AC.createBufferSource(); scr.buffer = noiseBuf; scr.loop = true;
+    const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1900; bp.Q.value = 3;
+    scrGain = AC.createGain(); scrGain.gain.value = 0;
+    scr.connect(bp); bp.connect(scrGain); scrGain.connect(AC.destination); scr.start();
+  } catch (e) { AC = null; }
+}
+function setSound(hz, vol, screech) {
+  if (!AC) return; const t = AC.currentTime;
+  eng.frequency.setTargetAtTime(hz, t, 0.04); engGain.gain.setTargetAtTime(vol, t, 0.08);
+  scrGain.gain.setTargetAtTime(screech, t, 0.06);
+}
+function thud(v) {
+  if (!AC) return; const t = AC.currentTime;
+  const s = AC.createBufferSource(); s.buffer = noiseBuf;
+  const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 350;
+  const g = AC.createGain(); g.gain.setValueAtTime(v || 0.7, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+  s.connect(f); f.connect(g); g.connect(AC.destination); s.start(t); s.stop(t + 0.4);
+}
+function beep(freq, dur) {
+  if (!AC) return; const t = AC.currentTime;
+  const o = AC.createOscillator(); o.type = 'square'; o.frequency.value = freq;
+  const g = AC.createGain(); g.gain.setValueAtTime(0.15, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+function engineHz(sp, load) {
+  const tops = [13, 22, 31, 41, 52, 75]; let lo = 0;
+  for (const t of tops) { if (sp < t) { const f = (sp - lo * 0.55) / (t - lo * 0.55); return 45 + 150 * clamp(f, 0, 1) + load * 25; } lo = t; }
+  return 200;
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (G && !G.over) G.paused = true; if (AC) AC.suspend(); }
+  else if (AC) AC.resume();
+});
+
+// ---------------------------------------------------------------- car physics
+const CAR_L = 4.4, CAR_W = 1.8;
+const CP = { m: 1250, I: 1900, a: 1.2, b: 1.35, mu: 1.1, P: 290000, Fmax: 13000, brake: 13000, drag: 1.15, roll: 14, B: 9, maxSteer: 0.55 };
+
+function makeCar(x, y, h) { return { x, y, h, vx: 0, vy: 0, r: 0, u: 0, v: 0, sp: 0, beta: 0, steer: 0, steerIn: 0, gasIn: 0, spin: 0, lw: null, rw: null }; }
+
+function stepCar(c, inp, dt, surf, onRoad) {
+  const ch = Math.cos(c.h), sh = Math.sin(c.h);
+  let u = c.vx * ch + c.vy * sh, v = -c.vx * sh + c.vy * ch, r = c.r;
+  const sp = Math.hypot(u, v);
+  const beta = sp > 2 ? Math.atan2(v, Math.max(Math.abs(u), 0.5)) : 0;
+  let steer = inp.steer * CP.maxSteer / (1 + sp / 45);
+  if (u > 2) steer += beta * 0.8;                 // vastaohjausapu
+  steer = clamp(steer, -0.85, 0.85); c.steer = steer;
+  const L = CP.a + CP.b, FzF = CP.m * 9.81 * CP.b / L, FzR = CP.m * 9.81 * CP.a / L;
+  const ue = Math.max(Math.abs(u), 2.5), sgn = u >= 0 ? 1 : -1;
+  const aF = Math.atan2(v + CP.a * r, ue) - steer * sgn;
+  const aR = Math.atan2(v - CP.b * r, ue);
+  const DF = CP.mu * surf * FzF, DR = CP.mu * surf * FzR * 1.15;
+  let drive = 0, lon = 0;
+  if (inp.gas > 0) drive = inp.gas * Math.min(CP.Fmax, CP.P / Math.max(sp, 1));
+  if (inp.brake) { if (u > 0.5) lon -= CP.brake; else if (!inp.gas) drive = -4500; }
+  const rr = clamp(Math.abs(drive) / (DR * 2.0), 0, 1);
+  let latR = Math.max(0.3, Math.sqrt(1 - rr * rr));   // teho vie takapään pidon
+  if (inp.hand) { latR *= 0.35; if (Math.abs(u) > 0.5) lon -= sgn * DR * 0.7; drive *= 0.3; }
+  const Fxr = clamp(drive, -DR * 1.2, DR * 1.2);
+  const FyF = -DF * Math.sin(1.35 * Math.atan(CP.B * aF));
+  const FyR = -DR * latR * Math.sin(1.35 * Math.atan(CP.B * aR));
+  const res = CP.drag * sp + CP.roll + (onRoad ? 0 : 260);
+  const Fx = Fxr + (Math.abs(u) > 0.3 ? lon : 0) - FyF * Math.sin(steer) - res * u;
+  const Fy = FyR + FyF * Math.cos(steer) - res * v * 0.3;
+  u += (Fx / CP.m) * dt;
+  v += (Fy / CP.m) * dt;
+  const B0 = inp.hand ? 1.2 : 0.7;   // driftinvakain: estää täyden pyörähdyksen
+  r += ((CP.a * FyF * Math.cos(steer) - CP.b * FyR) / CP.I - r * 0.2 + (sp > 4 ? 14 * (beta - clamp(beta, -B0, B0)) : 0)) * dt;
+  if (sp < 0.4 && !inp.gas && !inp.brake) { u *= 0.9; v *= 0.9; r *= 0.9; }
+  c.vx = u * ch - v * sh; c.vy = u * sh + v * ch; c.r = r;
+  c.h += r * dt; c.x += c.vx * dt; c.y += c.vy * dt;
+  c.u = u; c.v = v; c.sp = Math.hypot(u, v); c.beta = beta; c.spin = inp.gas ? rr : 0;
+}
+
+// ---------------------------------------------------------------- tracks
+const ROAD = 8, CURB = 9.6, WALL = 24;
+const TRACKS = [
+  { name: 'SATAMA', laps: 3, ai: 0.72, sc: 1.5,
+    pts: [[0,0],[250,0],[350,40],[380,140],[320,220],[200,230],[150,300],[180,400],[100,470],[-50,450],[-120,350],[-100,200],[-180,120],[-150,20]] },
+  { name: 'TEHDAS', laps: 3, ai: 0.78, sc: 1.7,
+    pts: [[0,0],[300,0],[380,60],[360,160],[260,180],[220,260],[300,340],[260,440],[120,440],[60,360],[-40,400],[-160,360],[-180,240],[-80,180],[-140,80],[-100,0]] },
+  { name: 'VUORISTO', laps: 3, ai: 0.84, sc: 1.5,
+    pts: [[0,0],[200,-40],[420,0],[520,120],[480,260],[340,280],[300,200],[200,180],[120,280],[200,400],[100,520],[-80,500],[-200,380],[-160,240],[-260,160],[-220,40],[-120,40]] }
+];
+const trackCache = {};
+function buildTrack(def) {
+  const P = def.pts.map(p => [p[0] * def.sc, p[1] * def.sc]); const n = P.length; const raw = [];
+  for (let i = 0; i < n; i++) {
+    const p0 = P[(i - 1 + n) % n], p1 = P[i], p2 = P[(i + 1) % n], p3 = P[(i + 2) % n];
+    for (let k = 0; k < 30; k++) {
+      const t = k / 30, t2 = t * t, t3 = t2 * t;
+      const f = (a, b, c, d) => 0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+      raw.push([f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])]);
+    }
+  }
+  const m = raw.length, cum = [0];
+  for (let i = 1; i <= m; i++) { const a = raw[i - 1], b = raw[i % m]; cum.push(cum[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1])); }
+  const total = cum[m], N = Math.floor(total / 2), step = total / N;
+  const X = new Float32Array(N), Y = new Float32Array(N);
+  let j = 0;
+  for (let i = 0; i < N; i++) {
+    const s = i * step; while (cum[j + 1] < s) j++;
+    const a = raw[j], b = raw[(j + 1) % m], t = (s - cum[j]) / ((cum[j + 1] - cum[j]) || 1);
+    X[i] = a[0] + (b[0] - a[0]) * t; Y[i] = a[1] + (b[1] - a[1]) * t;
+  }
+  const TX = new Float32Array(N), TY = new Float32Array(N), NX = new Float32Array(N), NY = new Float32Array(N), A = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const dx = X[(i + 1) % N] - X[(i - 1 + N) % N], dy = Y[(i + 1) % N] - Y[(i - 1 + N) % N], l = Math.hypot(dx, dy) || 1;
+    TX[i] = dx / l; TY[i] = dy / l; NX[i] = -TY[i]; NY[i] = TX[i]; A[i] = Math.atan2(TY[i], TX[i]);
+  }
+  let K = new Float32Array(N);
+  for (let i = 0; i < N; i++) K[i] = wrap(A[(i + 1) % N] - A[(i - 1 + N) % N]) / (2 * step);
+  for (let pass = 0; pass < 6; pass++) { const K2 = new Float32Array(N); for (let i = 0; i < N; i++) K2[i] = (K[(i - 1 + N) % N] + K[i] + K[(i + 1) % N]) / 3; K = K2; }
+  const V = new Float32Array(N);
+  for (let i = 0; i < N; i++) V[i] = Math.min(60, Math.sqrt(1.25 * 9.81 / Math.max(Math.abs(K[i]), 1e-4)));
+  for (let pass = 0; pass < 2; pass++) for (let i = N - 1; i >= 0; i--) { const q = (i + 1) % N; V[i] = Math.min(V[i], Math.sqrt(V[q] * V[q] + 2 * 9 * step)); }
+  let OFF = new Float32Array(N);
+  for (let i = 0; i < N; i++) OFF[i] = clamp(K[i] * 350, -4.5, 4.5);
+  for (let pass = 0; pass < 12; pass++) { const O2 = new Float32Array(N); for (let i = 0; i < N; i++) O2[i] = (OFF[(i - 2 + N) % N] + OFF[(i - 1 + N) % N] + OFF[i] + OFF[(i + 1) % N] + OFF[(i + 2) % N]) / 5; OFF = O2; }
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  for (let i = 0; i < N; i++) { minX = Math.min(minX, X[i]); maxX = Math.max(maxX, X[i]); minY = Math.min(minY, Y[i]); maxY = Math.max(maxY, Y[i]); }
+  return { N, step, total: N * step, X, Y, TX, TY, NX, NY, A, K, V, OFF, minX, maxX, minY, maxY, def };
+}
+function getTrack(i) { return trackCache[i] || (trackCache[i] = buildTrack(TRACKS[i])); }
+function nearest(tr, x, y, hint) {
+  let best = 0, bd = 1e18; const N = tr.N;
+  if (hint == null || hint < 0) { for (let i = 0; i < N; i++) { const d = (tr.X[i] - x) ** 2 + (tr.Y[i] - y) ** 2; if (d < bd) { bd = d; best = i; } } }
+  else { for (let o = -50; o <= 50; o++) { const i = (hint + o + N) % N; const d = (tr.X[i] - x) ** 2 + (tr.Y[i] - y) ** 2; if (d < bd) { bd = d; best = i; } } }
+  return { i: best, lat: (x - tr.X[best]) * tr.NX[best] + (y - tr.Y[best]) * tr.NY[best] };
+}
+function trackAt(tr, s) {
+  const sw = ((s % tr.total) + tr.total) % tr.total, f = sw / tr.step, i = Math.floor(f) % tr.N, j = (i + 1) % tr.N, t = f - Math.floor(f);
+  return { i, x: tr.X[i] + (tr.X[j] - tr.X[i]) * t, y: tr.Y[i] + (tr.Y[j] - tr.Y[i]) * t };
+}
+
+// ---------------------------------------------------------------- crowd
+const SHIRTS = ['#e33', '#36f', '#fc0', '#2c8', '#f80', '#a3f', '#fff', '#0cc', '#f6a', '#333'];
+const SKIN = ['#f1c27d', '#e0ac69', '#c68642', '#8d5524', '#ffdbac'];
+function makeCrowd(tr) {
+  const ppl = [];
+  const addGroup = (i, side, count) => {
+    for (let k = 0; k < count; k++) {
+      const ii = (i + Math.round(rnd(-3, 3)) + tr.N) % tr.N, lat = side * rnd(13, 21.5);
+      const x = tr.X[ii] + tr.NX[ii] * lat, y = tr.Y[ii] + tr.NY[ii] * lat;
+      ppl.push({ x, y, rot: Math.atan2(-tr.NY[ii] * side, -tr.NX[ii] * side) + rnd(-0.4, 0.4), down: false, vx: 0, vy: 0, rv: 0, t: 0,
+        col: SHIRTS[(Math.random() * SHIRTS.length) | 0], skin: SKIN[(Math.random() * SKIN.length) | 0], hair: Math.random() < 0.5 ? '#2a1a0a' : '#d9b55a', ph: rnd(0, TAU) });
+    }
+  };
+  for (let i = 15; i < tr.N; i += 15) {
+    const k = tr.K[i], curvy = Math.abs(k) > 0.01;
+    if (Math.random() < (curvy ? 0.75 : 0.2)) addGroup(i, curvy ? (k > 0 ? -1 : 1) : (Math.random() < 0.5 ? 1 : -1), 3 + ((Math.random() * 4) | 0));
+  }
+  addGroup(6, 1, 6); addGroup(6, -1, 6);
+  return ppl;
+}
+function drawPerson(p, t) {
+  ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+  if (!p.down) {
+    ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(0.15, 0.15, 0.2, 0.32, 0, 0, TAU); ctx.fill();
+    const cheer = Math.sin(t * 6 + p.ph) > 0.3;
+    ctx.strokeStyle = p.skin; ctx.lineWidth = 0.09;
+    ctx.beginPath(); ctx.moveTo(0, -0.24); ctx.lineTo(cheer ? 0.35 : 0.12, -0.33); ctx.moveTo(0, 0.24); ctx.lineTo(cheer ? 0.35 : 0.12, 0.33); ctx.stroke();
+    ctx.fillStyle = p.col; ctx.beginPath(); ctx.ellipse(0, 0, 0.16, 0.27, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = p.skin; ctx.beginPath(); ctx.arc(0.02, 0, 0.12, 0, TAU); ctx.fill();
+    ctx.fillStyle = p.hair; ctx.beginPath(); ctx.arc(-0.02, 0, 0.11, Math.PI * 0.5, Math.PI * 1.5); ctx.fill();
+  } else {
+    ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.fillRect(-0.5, -0.25, 1.6, 0.6);
+    ctx.fillStyle = '#2b3a67'; ctx.fillRect(0.3, -0.18, 0.8, 0.14); ctx.fillRect(0.3, 0.04, 0.75, 0.14);
+    ctx.fillStyle = p.col; ctx.fillRect(-0.3, -0.22, 0.62, 0.44);
+    ctx.strokeStyle = p.skin; ctx.lineWidth = 0.09;
+    ctx.beginPath(); ctx.moveTo(-0.2, -0.2); ctx.lineTo(-0.55, -0.45); ctx.moveTo(-0.2, 0.2); ctx.lineTo(0.1, 0.5); ctx.stroke();
+    ctx.fillStyle = p.skin; ctx.beginPath(); ctx.arc(-0.45, 0, 0.13, 0, TAU); ctx.fill();
+    ctx.fillStyle = p.hair; ctx.beginPath(); ctx.arc(-0.5, 0, 0.11, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- car drawing (top-down)
+const STY = {
+  coupe: { col: '#d4141c', dark: '#8e0d12', ws: [0.5, 1.0], roof: [-0.8, 0.5], rw: [-1.5, -0.8], nose: 0.42 },
+  vette: { col: '#ffd21a', dark: '#b8930a', ws: [0.0, 0.55], roof: [-0.9, 0.0], rw: [-1.4, -0.9], nose: 0.55 }
+};
+function drawCarTop(c, st, steer) {
+  const L = CAR_L / 2, Wd = CAR_W / 2;
+  ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.h);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(-L + 0.25, -Wd + 0.25, CAR_L, CAR_W, 0.45); ctx.fill();
+  ctx.fillStyle = '#111';
+  for (const w of [[1.32, Wd - 0.06, 1], [1.32, -Wd + 0.06, 1], [-1.32, Wd - 0.06, 0], [-1.32, -Wd + 0.06, 0]]) {
+    ctx.save(); ctx.translate(w[0], w[1]); if (w[2]) ctx.rotate(steer || 0); ctx.fillRect(-0.34, -0.14, 0.68, 0.28); ctx.restore();
+  }
+  ctx.beginPath();
+  ctx.moveTo(L, -Wd + st.nose * 0.7); ctx.quadraticCurveTo(L, -Wd, L - 0.55, -Wd);
+  ctx.lineTo(-L + 0.3, -Wd); ctx.quadraticCurveTo(-L, -Wd, -L, -Wd + 0.3);
+  ctx.lineTo(-L, Wd - 0.3); ctx.quadraticCurveTo(-L, Wd, -L + 0.3, Wd);
+  ctx.lineTo(L - 0.55, Wd); ctx.quadraticCurveTo(L, Wd, L, Wd - st.nose * 0.7); ctx.closePath();
+  const g = ctx.createLinearGradient(0, -Wd, 0, Wd);
+  g.addColorStop(0, st.dark); g.addColorStop(0.35, st.col); g.addColorStop(0.5, '#ffffff'); g.addColorStop(0.53, st.col); g.addColorStop(1, st.dark);
+  ctx.fillStyle = g; ctx.fill(); ctx.lineWidth = 0.05; ctx.strokeStyle = '#000'; ctx.stroke();
+  ctx.fillStyle = st.col; ctx.fillRect(st.roof[0], -Wd + 0.25, st.roof[1] - st.roof[0], CAR_W - 0.5);
+  ctx.fillStyle = '#16202b';
+  ctx.beginPath(); ctx.moveTo(st.ws[0], -Wd + 0.22); ctx.lineTo(st.ws[1], -Wd + 0.13); ctx.lineTo(st.ws[1], Wd - 0.13); ctx.lineTo(st.ws[0], Wd - 0.22); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(st.rw[1], -Wd + 0.22); ctx.lineTo(st.rw[0], -Wd + 0.3); ctx.lineTo(st.rw[0], Wd - 0.3); ctx.lineTo(st.rw[1], Wd - 0.22); ctx.closePath(); ctx.fill();
+  ctx.fillRect(st.roof[0], -Wd + 0.12, st.roof[1] - st.roof[0], 0.1); ctx.fillRect(st.roof[0], Wd - 0.22, st.roof[1] - st.roof[0], 0.1);
+  ctx.fillStyle = '#fff6c8';
+  ctx.beginPath(); ctx.ellipse(L - 0.22, -Wd + 0.3, 0.16, 0.12, 0, 0, TAU); ctx.ellipse(L - 0.22, Wd - 0.3, 0.16, 0.12, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#ff2a2a'; ctx.fillRect(-L, -Wd + 0.15, 0.1, 0.4); ctx.fillRect(-L, Wd - 0.55, 0.1, 0.4);
+  ctx.fillStyle = st.dark; ctx.fillRect(st.ws[1] - 0.15, -Wd - 0.1, 0.18, 0.12); ctx.fillRect(st.ws[1] - 0.15, Wd - 0.02, 0.18, 0.12);
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- game state
+let state = 'menu', G = null, menuT = 0;
+function goMenu() { state = 'menu'; G = null; setSound(40, 0, 0); }
+function onBack() {
+  if (state === 'race' || state === 'jump') { if (G.paused || G.over) goMenu(); else G.paused = true; return true; }
+  return false;
+}
+window.onAndroidBack = onBack;
+function popup(R, text, col) { R.popups.push({ text, col: col || '#fff', t: 0 }); if (R.popups.length > 5) R.popups.shift(); }
+
+// ---------------------------------------------------------------- drift scoring
+function newDrift() { return { chain: 0, mult: 1, active: false, gap: 0, timeIn: 0, total: 0, spinT: 0, best: 0 }; }
+function bankDrift(R) {
+  const D = R.drift; if (D.chain <= 0) return;
+  const pts = Math.round(D.chain * D.mult); D.total += pts; if (pts > D.best) D.best = pts;
+  popup(R, '+' + pts + (D.mult > 1 ? '  (x' + D.mult + ')' : ''), '#7dff7d');
+  D.chain = 0; D.mult = 1; D.gap = 0; D.active = false;
+}
+function breakDrift(R) {
+  const D = R.drift;
+  if (D.chain > 50) popup(R, 'DRIFTI KATKESI!', '#ff5050');
+  D.chain = 0; D.mult = 1; D.active = false; D.gap = 0;
+}
+function updDrift(R, dt, car, onRoad) {
+  const D = R.drift, ang = Math.abs(car.beta) * 180 / Math.PI;
+  if (ang > 115 && car.sp > 3) { D.spinT += dt; if (D.spinT > 0.4) { breakDrift(R); D.spinT = 0; } return; } else D.spinT = 0;
+  const drifting = car.sp > 7 && car.u > 0 && ang > 12 && onRoad;
+  if (drifting) {
+    if (!D.active) {
+      D.active = true; D.timeIn = 0;
+      if (D.chain > 0 && D.gap < 1.8) { D.mult = Math.min(10, D.mult + 1); popup(R, 'SARJA! x' + D.mult, '#ffd21a'); }
+    }
+    D.timeIn += dt;
+    if (D.timeIn > 2.5) { D.timeIn -= 2.5; D.mult = Math.min(10, D.mult + 1); popup(R, 'PITKÄ DRIFTI! x' + D.mult, '#ffd21a'); }
+    D.chain += dt * car.sp * Math.min(ang, 70) * 0.25; D.gap = 0;
+  } else {
+    D.active = false;
+    if (D.chain > 0) { D.gap += dt; if (D.gap > 1.8) bankDrift(R); }
+  }
+}
+
+// ---------------------------------------------------------------- race
+function startRace(ti) {
+  const tr = getTrack(ti), def = TRACKS[ti];
+  const i0 = tr.N - 5;
+  const car = makeCar(tr.X[i0] - tr.NX[i0] * 3.5, tr.Y[i0] - tr.NY[i0] * 3.5, tr.A[i0]);
+  G = {
+    kind: 'race', ti, tr, def, car, t: -3.5, time: 0, idx: i0, lat: -3.5, prog: -5 * tr.step, lapDone: 0, lapStart: 0, bestLap: 0,
+    ai: { s: -9 * tr.step, v: 0, x: 0, y: 0, h: tr.A[i0], lane: 3.5, off: 3.5, dodge: 0, dodgeT: 0, fin: false, finTime: 0, steer: 0, lw: null, rw: null },
+    crowd: makeCrowd(tr), marks: [], smoke: [], popups: [], drift: newDrift(), hits: 0, cam: { x: car.x, y: car.y }, shake: 0,
+    paused: false, over: false, overT: 0, place: 0, lastBeep: 4
+  };
+  aiPlace(G.ai, tr);
+  state = 'race';
+}
+function aiPlace(ai, tr) {
+  const p = trackAt(tr, ai.s); const i = p.i;
+  ai.x = p.x + tr.NX[i] * ai.off; ai.y = p.y + tr.NY[i] * ai.off;
+  ai.h = tr.A[i] + clamp(tr.K[i] * ai.v * 0.9, -0.5, 0.5);
+  ai.steer = clamp(tr.K[i] * 12, -0.45, 0.45);
+  ai.i = i;
+}
+function addMark(R, c, x1, y1, x2, y2, side) {
+  const key = side ? 'rw' : 'lw';
+  if (c[key]) { R.marks.push(c[key][0], c[key][1], x1, y1); }
+  c[key] = [x1, y1];
+  if (R.marks.length > 16000) R.marks.splice(0, 400);
+}
+function rearWheels(c) {
+  const ch = Math.cos(c.h), sh = Math.sin(c.h);
+  const bx = c.x - ch * 1.32, by = c.y - sh * 1.32;
+  return [[bx - sh * 0.8, by + ch * 0.8], [bx + sh * 0.8, by - ch * 0.8]];
+}
+function raceUpdate(R, dt, p) {
+  const tr = R.tr, car = R.car, ai = R.ai, laps = R.def.laps;
+  R.t += dt; const going = R.t >= 0;
+  if (!going) { const n = Math.ceil(-R.t); if (n < R.lastBeep) { R.lastBeep = n; beep(440, 0.15); } }
+  else if (R.lastBeep > 0) { R.lastBeep = 0; beep(880, 0.35); }
+  if (going && !R.over) R.time += dt;
+  const steerIn = (p.right ? 1 : 0) - (p.left ? 1 : 0);
+  car.steerIn += clamp(steerIn - car.steerIn, -dt * 4.5, dt * 4.5);
+  const gasT = p.gas ? 1 : 0; car.gasIn += clamp(gasT - car.gasIn, -dt * 8, dt * 5);
+  const nr = nearest(tr, car.x, car.y, R.idx);
+  const onRoad = Math.abs(nr.lat) < CURB, surf = onRoad ? 1 : 0.62;
+  if (going) {
+    const sub = 4, h = dt / sub;
+    for (let k = 0; k < sub; k++) stepCar(car, { steer: car.steerIn, gas: car.gasIn, brake: p.brake ? 1 : 0, hand: p.hand ? 1 : 0 }, h, surf, onRoad);
+  }
+  // seinät
+  const n2 = nearest(tr, car.x, car.y, nr.i), lim = WALL - 1.3;
+  if (Math.abs(n2.lat) > lim) {
+    const sg = Math.sign(n2.lat), nx = tr.NX[n2.i] * sg, ny = tr.NY[n2.i] * sg, pen = Math.abs(n2.lat) - lim;
+    car.x -= nx * pen; car.y -= ny * pen;
+    const vn = car.vx * nx + car.vy * ny;
+    if (vn > 0) {
+      car.vx -= 1.35 * vn * nx; car.vy -= 1.35 * vn * ny; car.vx *= 0.9; car.vy *= 0.9; car.r *= 0.6;
+      if (vn > 4) { thud(Math.min(1, vn / 15)); breakDrift(R); R.shake = Math.min(1, vn / 12); }
+    }
+  }
+  let di = n2.i - R.idx; if (di > tr.N / 2) di -= tr.N; if (di < -tr.N / 2) di += tr.N;
+  R.prog += di * tr.step; R.idx = n2.i; R.lat = n2.lat;
+  // kierrokset
+  const lapNow = Math.floor(R.prog / tr.total);
+  if (lapNow > R.lapDone && lapNow >= 1 && !R.over) {
+    R.lapDone = lapNow; const lt = R.time - R.lapStart; R.lapStart = R.time;
+    if (!R.bestLap || lt < R.bestLap) R.bestLap = lt;
+    if (lapNow >= laps) {
+      R.over = true; R.place = ai.fin ? 2 : 1; bankDrift(R);
+      R.bonus = R.place === 1 ? 5000 : 0; R.score = R.drift.total + R.bonus;
+      const key = 'race' + R.ti, best = store.get(key, 0); R.newBest = R.score > best; if (R.newBest) store.set(key, R.score);
+      popup(R, R.place === 1 ? 'VOITIT!' : 'MAALISSA', R.place === 1 ? '#7dff7d' : '#fff');
+    } else popup(R, 'KIERROS ' + (lapNow + 1) + '/' + laps + '   ' + fmtTime(lt), '#9cf');
+  }
+  if (going && !R.over) updDrift(R, dt, car, onRoad);
+  // AI
+  if (going) aiUpdate(R, dt);
+  // autojen törmäys
+  const pc = [[car.x + Math.cos(car.h) * 1.2, car.y + Math.sin(car.h) * 1.2], [car.x - Math.cos(car.h) * 1.2, car.y - Math.sin(car.h) * 1.2]];
+  const ac = [[ai.x + Math.cos(ai.h) * 1.2, ai.y + Math.sin(ai.h) * 1.2], [ai.x - Math.cos(ai.h) * 1.2, ai.y - Math.sin(ai.h) * 1.2]];
+  const avx = Math.cos(ai.h) * ai.v, avy = Math.sin(ai.h) * ai.v;
+  for (const a of pc) for (const b of ac) {
+    const dx = a[0] - b[0], dy = a[1] - b[1], d = Math.hypot(dx, dy);
+    if (d < 2.15 && d > 0.001) {
+      const nx = dx / d, ny = dy / d, pen = 2.15 - d; car.x += nx * pen; car.y += ny * pen;
+      const vn = (car.vx - avx) * nx + (car.vy - avy) * ny;
+      if (vn < 0) { car.vx -= 1.3 * vn * nx; car.vy -= 1.3 * vn * ny; car.r += (Math.random() - 0.5) * 0.3 * Math.abs(vn); ai.v *= 0.97; if (vn < -4) { thud(0.6); R.shake = 0.5; } }
+    }
+  }
+  // yleisö
+  const ch = Math.cos(car.h), sh = Math.sin(car.h);
+  for (const q of R.crowd) {
+    const dx = q.x - car.x, dy = q.y - car.y;
+    if (dx * dx + dy * dy < 9 && car.sp > 3) {
+      const lx = dx * ch + dy * sh, ly = -dx * sh + dy * ch;
+      if (Math.abs(lx) < 2.4 && Math.abs(ly) < 1.1) {
+        if (!q.down) { R.hits++; thud(0.5); if (R.hits % 3 === 1) popup(R, 'KATSOJA KAATUI!', '#ffa040'); }
+        q.down = true; q.t = 0;
+        q.vx = car.vx * 0.85 + rnd(-2, 2) - sh * ly * 3; q.vy = car.vy * 0.85 + rnd(-2, 2) + ch * ly * 3; q.rv = rnd(-12, 12);
+        car.vx *= 0.985; car.vy *= 0.985;
+      }
+    }
+    if (q.down) {
+      const f = Math.exp(-2.2 * dt); q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= f; q.vy *= f; q.rot += q.rv * dt; q.rv *= f;
+      q.t += dt; if (q.t > 6) { q.down = false; q.vx = q.vy = 0; }
+    }
+  }
+  // jäljet ja savu
+  const ang = Math.abs(car.beta);
+  const marking = car.sp > 4 && (ang > 0.16 || (p.hand && going) || (car.spin > 0.8 && car.sp < 28));
+  const rw = rearWheels(car);
+  if (marking) { addMark(R, car, rw[0][0], rw[0][1], 0, 0, 0); addMark(R, car, rw[1][0], rw[1][1], 0, 0, 1);
+    const n = Math.min(3, 1 + ang * 4);
+    for (let k = 0; k < n; k++) { const w = rw[k % 2]; R.smoke.push({ x: w[0], y: w[1], vx: rnd(-1, 1) - car.vx * 0.1, vy: rnd(-1, 1) - car.vy * 0.1, life: 0, max: rnd(0.8, 1.6), s: rnd(0.6, 1.1) }); }
+  } else { car.lw = null; car.rw = null; }
+  const aiHard = Math.abs(tr.K[ai.i]) * ai.v * ai.v > 9;
+  const arw = rearWheels(ai);
+  if (aiHard && going) { addMark(R, ai, arw[0][0], arw[0][1], 0, 0, 0); addMark(R, ai, arw[1][0], arw[1][1], 0, 0, 1); if (Math.random() < 0.5) R.smoke.push({ x: arw[0][0], y: arw[0][1], vx: rnd(-1, 1), vy: rnd(-1, 1), life: 0, max: rnd(0.6, 1.2), s: rnd(0.5, 0.9) }); }
+  else { ai.lw = null; ai.rw = null; }
+  for (const s of R.smoke) { s.life += dt; s.x += s.vx * dt; s.y += s.vy * dt; s.s += dt * 2.2; }
+  R.smoke = R.smoke.filter(s => s.life < s.max); if (R.smoke.length > 300) R.smoke.splice(0, R.smoke.length - 300);
+  for (const q of R.popups) q.t += dt; R.popups = R.popups.filter(q => q.t < 1.8);
+  // kamera
+  const sc = H / 3 / CAR_L;
+  let lx = car.vx * 0.55, ly = car.vy * 0.55;
+  lx = clamp(lx, -W * 0.3 / sc, W * 0.3 / sc); ly = clamp(ly, -H * 0.25 / sc, H * 0.25 / sc);
+  const k = Math.min(1, dt * 4); R.cam.x += (car.x + lx - R.cam.x) * k; R.cam.y += (car.y + ly - R.cam.y) * k;
+  R.shake = Math.max(0, R.shake - dt * 2.5);
+  // ääni
+  const drifting = R.drift.active ? 1 : 0;
+  setSound(engineHz(car.sp + (car.spin > 0.6 ? 6 : 0) + drifting * 4, car.gasIn), 0.05 + car.gasIn * 0.07, Math.min(0.12, (ang > 0.2 && car.sp > 5 ? ang * 0.12 : 0) + (p.hand && car.sp > 4 ? 0.06 : 0)));
+  if (R.over) R.overT += dt;
+}
+function aiUpdate(R, dt) {
+  const tr = R.tr, ai = R.ai, laps = R.def.laps;
+  const i = trackAt(tr, ai.s).i;
+  let vt = tr.V[i] * R.def.ai;
+  const gap = ai.s - R.prog;
+  if (gap > 80) vt *= 0.85; else if (gap > 30) vt *= 0.94; else if (gap < -150) vt *= 1.07;
+  if (ai.fin) vt = Math.min(vt, 14);
+  const ahead = R.prog - ai.s;
+  if (ahead > 0 && ahead < 14 && Math.abs(R.lat - ai.off) < 3) {
+    vt = Math.min(vt, R.car.sp * 0.97);
+    if (ai.dodgeT <= 0) { ai.dodge = R.lat > ai.off ? -1 : 1; ai.dodgeT = 2; }
+  }
+  ai.dodgeT -= dt;
+  if (ai.v < vt) ai.v = Math.min(vt, ai.v + 7 * dt); else ai.v = Math.max(vt, ai.v - 11 * dt);
+  ai.s += ai.v * dt;
+  ai.lane *= Math.exp(-dt * 0.4);
+  const target = clamp(tr.OFF[i] + ai.lane + (ai.dodgeT > 0 ? ai.dodge * 4 : 0), -6.5, 6.5);
+  ai.off += (target - ai.off) * Math.min(1, dt * 1.5);
+  aiPlace(ai, tr);
+  if (!ai.fin && ai.s >= laps * tr.total) { ai.fin = true; ai.finTime = R.time; if (!R.over) popup(R, 'KELTAINEN ON MAALISSA!', '#ffd21a'); }
+}
+function fmtTime(t) { const m = Math.floor(t / 60), s = t - m * 60; return m + ':' + (s < 10 ? '0' : '') + s.toFixed(2); }
+
+function drawRace(R) {
+  const tr = R.tr, sc = H / 3 / CAR_L;
+  ctx.fillStyle = '#2f5d29'; ctx.fillRect(0, 0, W, H);
+  const shx = (Math.random() - 0.5) * R.shake * 0.6, shy = (Math.random() - 0.5) * R.shake * 0.6;
+  const cx = R.cam.x + shx, cy = R.cam.y + shy;
+  ctx.save();
+  ctx.setTransform(DPR * sc, 0, 0, DPR * sc, DPR * (W / 2 - cx * sc), DPR * (H / 2 - cy * sc));
+  const vw = W / sc / 2 + 30, vh = H / sc / 2 + 30;
+  const path = (off) => { ctx.beginPath(); for (let i = 0; i < tr.N; i++) { const x = tr.X[i] + tr.NX[i] * off, y = tr.Y[i] + tr.NY[i] * off; if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); } ctx.closePath(); };
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  path(0); ctx.strokeStyle = '#4c8a3c'; ctx.lineWidth = WALL * 2; ctx.stroke();
+  // ruohotäplät
+  ctx.fillStyle = 'rgba(30,70,25,0.35)';
+  const gx0 = Math.floor((cx - vw) / 9) * 9, gy0 = Math.floor((cy - vh) / 9) * 9;
+  for (let gx = gx0; gx < cx + vw; gx += 9) for (let gy = gy0; gy < cy + vh; gy += 9) {
+    const hsh = Math.sin(gx * 12.9898 + gy * 78.233) * 43758.5453; const f = hsh - Math.floor(hsh);
+    if (f < 0.35) ctx.fillRect(gx + f * 9, gy + (f * 7 % 1) * 9, 1.2, 0.8);
+  }
+  path(0); ctx.strokeStyle = '#fff'; ctx.lineWidth = CURB * 2; ctx.stroke();
+  ctx.setLineDash([2.5, 2.5]); ctx.strokeStyle = '#d42020'; ctx.stroke(); ctx.setLineDash([]);
+  path(0); ctx.strokeStyle = '#3b3d42'; ctx.lineWidth = ROAD * 2; ctx.stroke();
+  ctx.setLineDash([3, 5]); ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 0.25; path(0); ctx.stroke(); ctx.setLineDash([]);
+  // lähtöviiva
+  ctx.save(); ctx.translate(tr.X[0], tr.Y[0]); ctx.rotate(tr.A[0]);
+  for (let a = 0; a < 2; a++) for (let b = -8; b < 8; b++) { ctx.fillStyle = (a + b) & 1 ? '#fff' : '#111'; ctx.fillRect(a * 1 - 1, b, 1, 1); }
+  ctx.restore();
+  // jäljet
+  ctx.strokeStyle = 'rgba(15,15,15,0.45)'; ctx.lineWidth = 0.28; ctx.beginPath();
+  const M = R.marks;
+  for (let i = 0; i < M.length; i += 4) { const x = M[i], y = M[i + 1]; if (Math.abs(x - cx) > vw || Math.abs(y - cy) > vh) continue; ctx.moveTo(x, y); ctx.lineTo(M[i + 2], M[i + 3]); }
+  ctx.stroke();
+  // rengasvallit
+  for (const sgn of [1, -1]) { path(WALL * sgn); ctx.strokeStyle = '#1a1a1a'; ctx.lineWidth = 1.4; ctx.stroke(); ctx.setLineDash([1.5, 1.5]); ctx.strokeStyle = '#c62828'; ctx.lineWidth = 0.9; ctx.stroke(); ctx.setLineDash([]); }
+  // yleisö
+  for (const q of R.crowd) if (Math.abs(q.x - cx) < vw && Math.abs(q.y - cy) < vh) drawPerson(q, R.time);
+  // autot
+  drawCarTop(R.ai, STY.vette, R.ai.steer);
+  drawCarTop(R.car, STY.coupe, R.car.steer);
+  // savu
+  for (const s of R.smoke) { const a = 0.35 * (1 - s.life / s.max); ctx.fillStyle = 'rgba(225,225,225,' + a.toFixed(3) + ')'; ctx.beginPath(); ctx.arc(s.x, s.y, s.s, 0, TAU); ctx.fill(); }
+  ctx.restore();
+}
+function drawMinimap(R) {
+  const tr = R.tr, m = Math.min(W, H) * 0.3, x0 = W - m - 12, y0 = 64;
+  const rx = tr.maxX - tr.minX, ry = tr.maxY - tr.minY, s = (m - 16) / Math.max(rx, ry);
+  const ox = x0 + 8 + (m - 16 - rx * s) / 2, oy = y0 + 8 + (m - 16 - ry * s) / 2;
+  ctx.save(); roundRect(x0, y0, m, m, 10); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fill();
+  ctx.beginPath(); for (let i = 0; i < tr.N; i += 3) { const x = ox + (tr.X[i] - tr.minX) * s, y = oy + (tr.Y[i] - tr.minY) * s; if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }
+  ctx.closePath(); ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 3; ctx.stroke();
+  const dot = (x, y, c) => { ctx.beginPath(); ctx.arc(ox + (x - tr.minX) * s, oy + (y - tr.minY) * s, 5, 0, TAU); ctx.fillStyle = c; ctx.fill(); ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.stroke(); };
+  dot(R.ai.x, R.ai.y, '#ffd21a'); dot(R.car.x, R.car.y, '#ff2020');
+  ctx.restore();
+}
+function drawPopups(R, y0) {
+  let y = y0; const fs = Math.min(W, H) * 0.06;
+  for (const q of R.popups) { ctx.globalAlpha = clamp(1.8 - q.t, 0, 1); txt(q.text, W / 2, y - q.t * 12, fs, q.col, 'center'); y += fs * 1.2; }
+  ctx.globalAlpha = 1;
+}
+function pauseButton(R) {
+  const r = Math.min(W, H) * 0.05, x = W - r - 12, y = r + 10;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.fillRect(x - r * 0.35, y - r * 0.4, r * 0.25, r * 0.8); ctx.fillRect(x + r * 0.1, y - r * 0.4, r * 0.25, r * 0.8);
+  if (!R.paused && !R.over && hitTap(x - r, y - r, 2 * r, 2 * r)) R.paused = true;
+}
+function pauseOverlay(R, restart) {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, W, H);
+  txt('TAUKO', W / 2, H * 0.25, H * 0.1, '#ffd21a', 'center');
+  const w = W * 0.34, h = H * 0.13, x = (W - w) / 2;
+  uiBtn(x, H * 0.38, w, h, 'JATKA', '', () => { R.paused = false; taps.length = 0; });
+  uiBtn(x, H * 0.38 + h * 1.2, w, h, 'ALOITA ALUSTA', '', restart);
+  uiBtn(x, H * 0.38 + h * 2.4, w, h, 'VALIKKO', '', goMenu);
+}
+function raceFrame(dt) {
+  const R = G, btns = ctrlButtons('race');
+  const p = (R.paused || R.over) ? {} : readControls(btns);
+  if (!R.paused) raceUpdate(R, dt, p); else setSound(40, 0, 0);
+  drawRace(R);
+  const car = R.car, fs = Math.min(W, H);
+  if (!R.over) drawButtons(btns, p, { left: '◀', right: '▶', gas: 'KAASU', brake: 'JARRU', hand: 'KÄSI-\nJARRU' });
+  // HUD
+  const lap = clamp(Math.floor(R.prog / R.tr.total) + 1, 1, R.def.laps);
+  const place = R.over ? R.place : (R.ai.fin || R.ai.s > R.prog ? 2 : 1);
+  txt('KIERROS ' + lap + '/' + R.def.laps, 14, fs * 0.06, fs * 0.05, '#fff');
+  txt('SIJA ' + place + '/2', 14, fs * 0.13, fs * 0.05, place === 1 ? '#7dff7d' : '#ff8080');
+  txt(fmtTime(R.time), 14, fs * 0.2, fs * 0.045, '#ddd');
+  txt('PISTEET ' + R.drift.total, 14, fs * 0.27, fs * 0.045, '#ffd21a');
+  txt(Math.round(car.sp * 3.6) + ' km/h', W / 2, H - fs * 0.06, fs * 0.06, '#fff', 'center');
+  const D = R.drift;
+  if (D.chain > 0) {
+    const ang = Math.round(Math.abs(car.beta) * 180 / Math.PI);
+    txt('DRIFTI ' + Math.round(D.chain) + '  x' + D.mult, W / 2, fs * 0.08, fs * 0.075, D.active ? '#ffd21a' : '#ccc', 'center');
+    if (D.active) txt(ang + '°', W / 2, fs * 0.16, fs * 0.05, '#fff', 'center');
+  }
+  drawPopups(R, fs * 0.26);
+  drawMinimap(R); pauseButton(R);
+  if (R.t < 1) {
+    const s = R.t < 0 ? String(Math.ceil(-R.t)) : 'AJA!';
+    txt(s, W / 2, H * 0.42, H * 0.22, R.t < 0 ? '#fff' : '#7dff7d', 'center');
+  }
+  if (R.paused) pauseOverlay(R, () => startRace(R.ti));
+  if (R.over && R.overT > 1.2) {
+    ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, W, H);
+    txt(R.place === 1 ? 'VOITIT KISAN!' : 'KELTAINEN VOITTI', W / 2, H * 0.12, H * 0.09, R.place === 1 ? '#7dff7d' : '#ffd21a', 'center');
+    const lines = [
+      ['Rata', R.def.name], ['Aika', fmtTime(R.time)], ['Paras kierros', fmtTime(R.bestLap)],
+      ['Driftipisteet', String(R.drift.total)], ['Paras drifti', String(R.drift.best)], ['Sijoitusbonus', String(R.bonus)],
+      ['Kaatuneita katsojia', String(R.hits)], ['YHTEENSÄ', R.score + (R.newBest ? '  ENNÄTYS!' : '')]
+    ];
+    lines.forEach((l, k) => { const y = H * 0.24 + k * H * 0.065; txt(l[0], W * 0.3, y, H * 0.045, '#ccc', 'left', false); txt(l[1], W * 0.7, y, H * 0.045, k === 7 ? '#ffd21a' : '#fff', 'right'); });
+    const w = W * 0.25, h = H * 0.12;
+    uiBtn(W / 2 - w - 10, H * 0.82, w, h, 'UUDESTAAN', '', () => startRace(R.ti));
+    uiBtn(W / 2 + 10, H * 0.82, w, h, 'VALIKKO', '', goMenu);
+  }
+}
+
+// ---------------------------------------------------------------- ski jump
+const KX = 500, LIP = 560, HN = 2100, GJ = 15;
+const HILL = new Float32Array(HN), HS = new Float32Array(HN);
+(function () {
+  let y = 0;
+  for (let x = 0; x < HN; x++) {
+    let s;
+    if (x < KX) s = 0;
+    else if (x < LIP) s = 0.38 * (x - KX) / (LIP - KX);
+    else if (x < LIP + 150) s = -0.15 - 0.45 * (x - LIP) / 150;
+    else if (x < 1300) s = -0.6;
+    else if (x < 1500) s = -0.6 * (1 - (x - 1300) / 200);
+    else s = 0;
+    HS[x] = s; HILL[x] = y - (x >= LIP ? 6 : 0); y += s;
+  }
+})();
+function hY(x) { if (x <= 0) return 0; if (x >= HN - 1) return HILL[HN - 1]; const i = x | 0, f = x - i; return HILL[i] * (1 - f) + HILL[i + 1] * f; }
+function hS(x) { return HS[clamp(x | 0, 0, HN - 1)]; }
+
+function startJump() {
+  G = { kind: 'jump', phase: 'run', x: 20, y: 0, spd: 0, vx: 0, vy: 0, pitch: 0, pr: 0, yaw: 0, yr: 0, cumP: 0, cumY: 0, t: 0, wheel: 0,
+    sc: H / 3 / CAR_L, camX: 20, camY: 1, popups: [], smoke: [], fShown: 0, sShown: 0, maxH: 0, dist: 0, flips: 0, half: 0, score: 0,
+    paused: false, over: false, overT: 0, stopT: 0, crashT: 0, back: false, best: store.get('jump', 0), bestDist: store.get('jumpDist', 0) };
+  state = 'jump';
+}
+function jumpLand(J) {
+  const th = Math.atan(hS(J.x)); J.y = hY(J.x);
+  const pd = wrap(J.pitch - th), yw = wrap(J.yaw);
+  const back = Math.abs(Math.abs(yw) - Math.PI) < 0.6, fwd = Math.abs(yw) < 0.6;
+  J.dist = Math.max(0, J.x - LIP);
+  J.flips = Math.floor((Math.abs(J.cumP) + 0.6) / TAU);
+  J.half = Math.floor((Math.abs(J.cumY) + 0.6) / Math.PI);
+  if (Math.abs(pd) < 0.65 && (fwd || back)) {
+    J.phase = 'roll'; J.back = back; J.yaw = back ? Math.PI : 0; J.pitch = th;
+    J.spd = Math.max(0, (J.vx * Math.cos(th) + J.vy * Math.sin(th)) * 0.85);
+    J.score = Math.round(J.dist * 10 + J.flips * 1500 + J.half * 700 + (back ? 800 : 0));
+    thud(0.5); popup(J, back ? 'TAKAPERIN ALAS!' : 'HYVÄ ALASTULO!', '#7dff7d'); popup(J, Math.round(J.dist) + ' m', '#fff');
+  } else {
+    J.phase = 'crash'; J.ok = false; J.score = Math.round(J.dist * 5); J.cvx = J.vx * 0.5; J.cpr = (Math.random() < 0.5 ? -1 : 1) * 9; J.crashT = 0;
+    thud(1); popup(J, 'KOLARI!', '#ff5050'); popup(J, 'Temput eivät kelpaa', '#ccc');
+    for (let k = 0; k < 30; k++) J.smoke.push({ x: J.x, y: J.y + 1, vx: rnd(-6, 12), vy: rnd(1, 9), life: 0, max: rnd(0.8, 2), s: rnd(0.6, 1.4) });
+  }
+}
+function jumpUpdate(J, dt, p) {
+  J.t += dt;
+  if (J.phase === 'run') {
+    const th = Math.atan(hS(J.x));
+    let F = 0; if (p.gas) F = Math.min(CP.Fmax * 0.8, CP.P / Math.max(Math.abs(J.spd), 1));
+    if (p.brake) { if (J.spd > 0.5) F -= CP.brake; else if (!p.gas) F = -3000; }
+    const a = F / CP.m - 9.81 * Math.sin(th) - (CP.drag * Math.abs(J.spd) + CP.roll) * J.spd / CP.m;
+    J.spd += a * dt; const px = J.x; J.x += J.spd * Math.cos(th) * dt; if (J.x < 0) { J.x = 0; J.spd = 0; }
+    J.y = hY(J.x); J.pitch = th; J.vx = J.spd * Math.cos(th); J.vy = J.spd * Math.sin(th);
+    if (px < LIP && J.x >= LIP) { J.phase = 'air'; J.pr = 0; J.yr = 0; J.cumP = 0; J.cumY = 0; J.takeoff = J.spd; popup(J, 'HYPPY! ' + Math.round(J.spd * 3.6) + ' km/h', '#ffd21a'); }
+    setSound(engineHz(Math.abs(J.spd), p.gas ? 1 : 0), p.gas ? 0.12 : 0.05, 0);
+  } else if (J.phase === 'air') {
+    const acc = 11, mx = 8;
+    if (p.gas) J.pr -= acc * dt; else if (p.brake) J.pr += acc * dt; else { J.pr *= Math.exp(-1.5 * dt); J.pr += wrap(Math.atan2(J.vy, J.vx) - J.pitch) * 1.3 * dt; }
+    if (p.right) J.yr += acc * dt; else if (p.left) J.yr -= acc * dt; else J.yr *= Math.exp(-1.5 * dt);
+    J.pr = clamp(J.pr, -mx, mx); J.yr = clamp(J.yr, -mx, mx);
+    J.pitch += J.pr * dt; J.cumP += J.pr * dt; J.yaw += J.yr * dt; J.cumY += J.yr * dt;
+    J.vy -= GJ * dt; J.vx *= Math.exp(-0.02 * dt); J.x += J.vx * dt; J.y += J.vy * dt;
+    J.maxH = Math.max(J.maxH, J.y - hY(J.x));
+    const f = Math.floor(Math.abs(J.cumP) / TAU); if (f > J.fShown) { J.fShown = f; popup(J, 'VOLTTI x' + f + '!', '#ffd21a'); beep(660 + f * 110, 0.12); }
+    const hs = Math.floor(Math.abs(J.cumY) / Math.PI); if (hs > J.sShown) { J.sShown = hs; popup(J, 'KIERRE ' + (hs * 180) + '°', '#9cf'); beep(520 + hs * 80, 0.1); }
+    if (J.y <= hY(J.x)) jumpLand(J);
+    setSound(engineHz(40, 0) + Math.abs(J.pr) * 8, p.gas || p.brake ? 0.09 : 0.04, 0);
+  } else if (J.phase === 'roll') {
+    const th = Math.atan(hS(J.x)); const dec = (J.x > 1500 ? 7 : 2) + (p.brake ? 9 : 0);
+    J.spd += (-9.81 * Math.sin(th) - dec - CP.drag * J.spd * J.spd / CP.m) * dt;
+    if (J.spd <= 0) { J.spd = 0; J.stopT += dt; }
+    J.x = Math.min(HN - 3, J.x + J.spd * Math.cos(th) * dt); J.y = hY(J.x); J.pitch = th;
+    J.vx = J.spd * Math.cos(th); J.vy = J.spd * Math.sin(th);
+    if (J.x >= HN - 3) J.spd = 0;
+    if (J.stopT > 0.8 && !J.over) jumpFinish(J);
+    setSound(engineHz(J.spd, 0), 0.04, p.brake && J.spd > 3 ? 0.08 : 0);
+  } else if (J.phase === 'crash') {
+    J.crashT += dt; J.cvx *= Math.exp(-1.3 * dt);
+    J.x = Math.min(HN - 3, J.x + J.cvx * dt);
+    J.y = hY(J.x) + Math.abs(Math.sin(J.crashT * 6)) * Math.max(0, 2.5 - J.crashT);
+    J.pitch += J.cpr * dt; J.cpr *= Math.exp(-1.4 * dt); J.yaw += J.cpr * 0.3 * dt; J.vx = J.cvx; J.vy = 0;
+    if (Math.random() < 0.4) J.smoke.push({ x: J.x, y: J.y + 0.5, vx: rnd(-2, 2), vy: rnd(0, 3), life: 0, max: rnd(0.8, 1.6), s: rnd(0.5, 1) });
+    if (J.crashT > 3.2 && !J.over) jumpFinish(J);
+    setSound(40, 0, 0);
+  }
+  if (J.over) { J.overT += dt; setSound(40, 0, 0); }
+  for (const s of J.smoke) { s.life += dt; s.x += s.vx * dt; s.y += s.vy * dt; s.s += dt * 1.5; }
+  J.smoke = J.smoke.filter(s => s.life < s.max);
+  for (const q of J.popups) q.t += dt; J.popups = J.popups.filter(q => q.t < 1.8);
+  // kamera
+  const sc0 = H / 3 / CAR_L, hag = Math.max(0, J.y - hY(J.x));
+  const tsc = Math.min(sc0, H * 0.5 / (hag + 7));
+  J.sc += (tsc - J.sc) * Math.min(1, dt * 2.5);
+  const k = Math.min(1, dt * 5);
+  J.camX += (J.x + clamp(J.vx * 0.25, -20, 25) - J.camX) * k;
+  J.camY += (J.y - hag * 0.5 + 1.5 - J.camY) * k;
+}
+function jumpFinish(J) {
+  J.over = true;
+  J.newBest = J.score > J.best; if (J.newBest) { J.best = J.score; store.set('jump', J.score); }
+  if (J.dist > J.bestDist) { J.bestDist = J.dist; store.set('jumpDist', J.dist); }
+}
+function drawCarSide(x, y, pitch, yaw, st, sc, wheel) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(-pitch); ctx.scale(sc, -sc);
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  if (Math.abs(cy) > 0.03) {
+    ctx.save(); ctx.scale(cy, 1);
+    ctx.beginPath();
+    const pts = [[-2.2, 0.3], [-2.2, 0.78], [-1.95, 0.96], [-1.25, 1.0], [-0.45, 1.34], [0.35, 1.36], [1.05, 0.98], [2.05, 0.82], [2.2, 0.6], [2.2, 0.3]];
+    pts.forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1])); ctx.closePath();
+    ctx.fillStyle = st.col; ctx.fill(); ctx.lineWidth = 0.05; ctx.strokeStyle = '#000'; ctx.stroke();
+    ctx.fillStyle = st.dark; ctx.fillRect(-2.2, 0.3, 4.4, 0.12);
+    ctx.beginPath(); [[-1.15, 1.03], [-0.45, 1.28], [0.3, 1.3], [0.92, 1.0]].forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1])); ctx.closePath();
+    ctx.fillStyle = '#1a2633'; ctx.fill();
+    ctx.strokeStyle = st.dark; ctx.lineWidth = 0.04; ctx.beginPath(); ctx.moveTo(0.3, 0.98); ctx.lineTo(0.3, 0.45); ctx.moveTo(-0.9, 1.0); ctx.lineTo(-0.9, 0.5); ctx.stroke();
+    ctx.fillStyle = '#fff6c8'; ctx.fillRect(2.02, 0.62, 0.17, 0.11);
+    ctx.fillStyle = '#ff2a2a'; ctx.fillRect(-2.2, 0.66, 0.12, 0.12);
+    for (const wx of [1.35, -1.35]) {
+      ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(wx, 0.33, 0.33, 0, TAU); ctx.fill();
+      ctx.fillStyle = '#aaa'; ctx.beginPath(); ctx.arc(wx, 0.33, 0.18, 0, TAU); ctx.fill();
+      ctx.strokeStyle = '#555'; ctx.lineWidth = 0.05; ctx.beginPath();
+      for (let k = 0; k < 5; k++) { const a = -wheel + k * TAU / 5; ctx.moveTo(wx, 0.33); ctx.lineTo(wx + Math.cos(a) * 0.17, 0.33 + Math.sin(a) * 0.17); } ctx.stroke();
+    }
+    ctx.restore();
+  }
+  const fw = CAR_W * Math.abs(sy);
+  if (fw > 0.06) {
+    const front = sy > 0, cx = (front ? 1 : -1) * (CAR_L / 2 - 0.1) * cy, hw = fw / 2;
+    ctx.fillStyle = '#111'; ctx.fillRect(cx - hw, 0, fw * 0.16, 0.5); ctx.fillRect(cx + hw - fw * 0.16, 0, fw * 0.16, 0.5);
+    ctx.fillStyle = st.col; ctx.fillRect(cx - hw, 0.28, fw, 0.62);
+    ctx.beginPath(); ctx.moveTo(cx - hw, 0.9); ctx.lineTo(cx - hw * 0.72, 1.35); ctx.lineTo(cx + hw * 0.72, 1.35); ctx.lineTo(cx + hw, 0.9); ctx.closePath(); ctx.fill();
+    ctx.lineWidth = 0.04; ctx.strokeStyle = '#000'; ctx.stroke(); ctx.strokeRect(cx - hw, 0.28, fw, 0.62);
+    ctx.fillStyle = '#1a2633'; ctx.beginPath(); ctx.moveTo(cx - hw * 0.85, 0.95); ctx.lineTo(cx - hw * 0.65, 1.28); ctx.lineTo(cx + hw * 0.65, 1.28); ctx.lineTo(cx + hw * 0.85, 0.95); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = front ? '#fff6c8' : '#ff2a2a';
+    ctx.fillRect(cx - hw * 0.92, 0.62, fw * 0.22, 0.13); ctx.fillRect(cx + hw * 0.92 - fw * 0.22, 0.62, fw * 0.22, 0.13);
+    ctx.fillStyle = '#222'; ctx.fillRect(cx - hw * 0.4, front ? 0.36 : 0.4, fw * 0.4, front ? 0.18 : 0.1);
+  }
+  ctx.restore();
+}
+function drawJump(J) {
+  const sc = J.sc, X = wx => W / 2 + (wx - J.camX) * sc, Y = wy => H * 0.55 - (wy - J.camY) * sc;
+  const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#3d7fd6'); g.addColorStop(1, '#bfe3ff');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // vuoret (parallaksi)
+  for (const [par, col, amp, base] of [[0.03, '#8fa7c4', 0.18, 0.62], [0.07, '#6f8aa8', 0.14, 0.72]]) {
+    ctx.beginPath(); ctx.moveTo(0, H);
+    for (let sx = 0; sx <= W + 8; sx += 8) { const u = sx * 0.6 + J.camX * par * 40; const h = Math.sin(u * 0.004) * 0.5 + Math.sin(u * 0.011 + 1.3) * 0.3 + Math.sin(u * 0.023 + 2) * 0.15; ctx.lineTo(sx, H * base - (h + 1) * H * amp - (J.camY - 1) * sc * par * 0.5); }
+    ctx.lineTo(W, H); ctx.closePath(); ctx.fillStyle = col; ctx.fill();
+  }
+  const x0 = J.camX - W / 2 / sc - 5, x1 = J.camX + W / 2 / sc + 5, stp = Math.max(0.5, 3 / sc);
+  ctx.beginPath(); ctx.moveTo(X(x0), Y(hY(x0)));
+  for (let x = x0; x <= x1; x += stp) ctx.lineTo(X(x), Y(hY(x)));
+  ctx.lineTo(X(x1), H + 10); ctx.lineTo(X(x0), H + 10); ctx.closePath();
+  ctx.fillStyle = '#5b8f3a'; ctx.fill();
+  ctx.lineWidth = Math.max(2, 0.4 * sc); ctx.strokeStyle = '#3f6b27';
+  ctx.beginPath(); let started = false;
+  for (let x = Math.max(x0, LIP); x <= x1; x += stp) { if (!started) { ctx.moveTo(X(x), Y(hY(x))); started = true; } else ctx.lineTo(X(x), Y(hY(x))); } ctx.stroke();
+  if (x0 < LIP) {
+    ctx.beginPath(); ctx.moveTo(X(x0), Y(hY(x0)));
+    for (let x = x0; x <= Math.min(x1, LIP - 0.01); x += stp) ctx.lineTo(X(x), Y(hY(x)));
+    ctx.strokeStyle = '#444'; ctx.lineWidth = Math.max(3, 0.5 * sc); ctx.stroke();
+    // ponnistusrampin tuet
+    ctx.strokeStyle = '#7a4a22'; ctx.lineWidth = Math.max(2, 0.25 * sc);
+    for (let x = KX + 6; x < LIP; x += 6) { if (x < x0 || x > x1) continue; ctx.beginPath(); ctx.moveTo(X(x), Y(hY(x))); ctx.lineTo(X(x), Y(0)); ctx.stroke(); }
+    // keltamusta reuna
+    if (LIP > x0 && LIP < x1) { ctx.fillStyle = '#ffd21a'; ctx.fillRect(X(LIP) - 0.4 * sc, Y(hY(LIP - 0.5)), 0.4 * sc, 6 * sc); }
+  }
+  // etäisyysmerkit
+  ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+  for (let d = 50; d <= 1100; d += 50) {
+    const x = LIP + d; if (x < x0 || x > x1) continue;
+    const gx = X(x), gy = Y(hY(x)); ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(gx, gy); ctx.lineTo(gx, gy - 3 * sc); ctx.stroke();
+    ctx.font = 'bold ' + Math.max(11, Math.round(1.4 * sc)) + 'px sans-serif'; ctx.fillStyle = '#fff'; ctx.fillText(d + ' m', gx, gy - 3.1 * sc);
+  }
+  if (J.bestDist > 0) { const x = LIP + J.bestDist; if (x > x0 && x < x1) { const gx = X(x), gy = Y(hY(x)); ctx.fillStyle = '#ff3030'; ctx.fillRect(gx - 1, gy - 5 * sc, 2, 5 * sc); ctx.fillRect(gx, gy - 5 * sc, 2.2 * sc, 1.3 * sc); } }
+  // yleisö alhaalla
+  for (let x = 1540; x < 1720; x += 2.5) {
+    if (x < x0 || x > x1) continue; const gx = X(x), gy = Y(hY(x) + 0) - 0.2 * sc, hh = 1.7 * sc, jumpY = Math.max(0, Math.sin(J.t * 7 + x)) * 0.3 * sc;
+    ctx.fillStyle = SHIRTS[(x * 7 | 0) % SHIRTS.length]; ctx.fillRect(gx - 0.22 * sc, gy - hh * 0.8 - jumpY, 0.44 * sc, hh * 0.5);
+    ctx.fillStyle = SKIN[(x * 3 | 0) % SKIN.length]; ctx.beginPath(); ctx.arc(gx, gy - hh * 0.9 - jumpY, 0.15 * sc, 0, TAU); ctx.fill();
+  }
+  // varjo
+  const hag = Math.max(0, J.y - hY(J.x));
+  if (J.phase === 'air') { ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(X(J.x), Y(hY(J.x)), Math.max(3, CAR_L * sc * 0.5 / (1 + hag * 0.04)), Math.max(1.5, 0.3 * sc), 0, 0, TAU); ctx.fill(); }
+  drawCarSide(X(J.x), Y(J.y), J.pitch, J.yaw, STY.coupe, sc, J.x / 0.33);
+  for (const s of J.smoke) { const a = 0.45 * (1 - s.life / s.max); ctx.fillStyle = 'rgba(200,190,170,' + a.toFixed(3) + ')'; ctx.beginPath(); ctx.arc(X(s.x), Y(s.y), s.s * sc, 0, TAU); ctx.fill(); }
+}
+function jumpFrame(dt) {
+  const J = G, btns = ctrlButtons('jump');
+  const p = (J.paused || J.over) ? {} : readControls(btns);
+  if (!J.paused) jumpUpdate(J, dt, p); else setSound(40, 0, 0);
+  drawJump(J);
+  const fs = Math.min(W, H);
+  const air = J.phase === 'air';
+  if (!J.over && J.phase !== 'crash') drawButtons(btns, p, air ? { left: '⟲', right: '⟳', gas: 'VOLTTI\nETEEN', brake: 'VOLTTI\nTAAKSE' } : { left: '', right: '', gas: 'KAASU', brake: 'JARRU' });
+  txt('MÄKIHYPPY', 14, fs * 0.06, fs * 0.05, '#ffd21a');
+  txt(Math.round(Math.hypot(J.vx, J.vy) * 3.6) + ' km/h', 14, fs * 0.13, fs * 0.05, '#fff');
+  if (J.phase === 'run') {
+    const left = LIP - J.x;
+    txt(left > 0 ? 'Ponnistusrampille ' + Math.round(left) + ' m' : '', 14, fs * 0.2, fs * 0.04, '#ddd');
+    if (J.t < 5) txt('Kiihdytä täysillä kohti hyppyrimäkeä!', W / 2, H * 0.3, fs * 0.05, '#fff', 'center');
+  }
+  if (air) {
+    txt('Pituus ' + Math.max(0, Math.round(J.x - LIP)) + ' m', 14, fs * 0.2, fs * 0.045, '#fff');
+    txt('Korkeus ' + Math.round(J.y - hY(J.x)) + ' m', 14, fs * 0.26, fs * 0.04, '#ddd');
+    txt('Voltit ' + Math.floor(Math.abs(J.cumP) / TAU) + '   Kierre ' + Math.round(Math.abs(J.cumY) * 180 / Math.PI) + '°', W / 2, fs * 0.07, fs * 0.05, '#fff', 'center');
+    const th = Math.atan(hS(J.x)), pd = Math.abs(wrap(J.pitch - th)), yw = Math.abs(wrap(J.yaw));
+    const ok = pd < 0.65 && (yw < 0.6 || Math.abs(yw - Math.PI) < 0.6);
+    txt(ok ? 'ASENTO OK' : 'SUORISTA!', W / 2, fs * 0.14, fs * 0.045, ok ? '#7dff7d' : '#ff6060', 'center');
+  }
+  drawPopups(J, fs * 0.24);
+  pauseButton(J);
+  if (J.paused) pauseOverlay(J, startJump);
+  if (J.over && J.overT > 0.8) {
+    ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, W, H);
+    txt(J.phase === 'crash' ? 'KOLARI!' : 'HYPPY ONNISTUI!', W / 2, H * 0.13, H * 0.09, J.phase === 'crash' ? '#ff6060' : '#7dff7d', 'center');
+    const lines = [['Lähtönopeus', Math.round((J.takeoff || 0) * 3.6) + ' km/h'], ['Pituus', Math.round(J.dist) + ' m'], ['Lentokorkeus max', Math.round(J.maxH) + ' m'],
+      ['Voltit', J.phase === 'crash' ? '–' : String(J.flips)], ['Vaakakierteet', J.phase === 'crash' ? '–' : (J.half * 180) + '°'], ['PISTEET', J.score + (J.newBest ? '  ENNÄTYS!' : '')], ['Ennätys', J.best + ' p / ' + Math.round(J.bestDist) + ' m']];
+    lines.forEach((l, k) => { const y = H * 0.27 + k * H * 0.07; txt(l[0], W * 0.3, y, H * 0.047, '#ccc', 'left', false); txt(l[1], W * 0.7, y, H * 0.047, k === 5 ? '#ffd21a' : '#fff', 'right'); });
+    const w = W * 0.25, h = H * 0.12;
+    uiBtn(W / 2 - w - 10, H * 0.8, w, h, 'UUDESTAAN', '', startJump);
+    uiBtn(W / 2 + 10, H * 0.8, w, h, 'VALIKKO', '', goMenu);
+  }
+}
+
+// ---------------------------------------------------------------- menu
+function menuFrame(dt) {
+  menuT += dt; setSound(40, 0, 0);
+  const g = ctx.createLinearGradient(0, 0, W, H); g.addColorStop(0, '#1b1b24'); g.addColorStop(1, '#3a1010');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 6;
+  for (let k = 0; k < 6; k++) { ctx.beginPath(); ctx.arc(W * 0.24, H * 0.58, H * (0.18 + k * 0.035), 0, TAU); ctx.stroke(); }
+  const sc = H * 0.3 / CAR_L;
+  ctx.save(); ctx.translate(W * 0.24, H * 0.58); ctx.scale(sc, sc);
+  const a = menuT * 1.1, R = H * 0.25 / sc;
+  drawCarTop({ x: Math.cos(a) * R, y: Math.sin(a) * R, h: a + Math.PI / 2 + 0.6 }, STY.coupe, -0.4);
+  const b = a + Math.PI;
+  drawCarTop({ x: Math.cos(b) * R * 0.55, y: Math.sin(b) * R * 0.55, h: b + Math.PI / 2 + 0.4 }, STY.vette, -0.3);
+  ctx.restore();
+  txt('DRIFT COUPE', W * 0.04, H * 0.11, H * 0.11, '#ff2a2a');
+  txt('Takavetoinen punainen coupe vastaan keltainen V8', W * 0.04, H * 0.2, H * 0.04, '#ddd', 'left', false);
+  const w = W * 0.42, h = H * 0.135, x = W * 0.54; let y = H * 0.08;
+  TRACKS.forEach((t, i) => { const best = store.get('race' + i, 0); uiBtn(x, y, w, h, 'RATA ' + (i + 1) + ': ' + t.name, 'Ennätys: ' + best + ' p', () => startRace(i)); y += h * 1.15; });
+  uiBtn(x, y, w, h, 'MÄKIHYPPY', 'Ennätys: ' + store.get('jump', 0) + ' p / ' + Math.round(store.get('jumpDist', 0)) + ' m', startJump);
+  y += h * 1.25;
+  const fs = H * 0.033;
+  txt('Pitkä drifti ja peräkkäiset driftit nostavat kerrointa (max x10).', x, y, fs, '#bbb', 'left', false);
+  txt('Seinään osuminen katkaisee driftisarjan.', x, y + fs * 1.4, fs, '#bbb', 'left', false);
+}
+
+// ---------------------------------------------------------------- loop
+let last = 0;
+function frame(now) {
+  const dt = last ? Math.min(0.05, (now - last) / 1000) : 0.016; last = now;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  try {
+    if (state === 'menu') menuFrame(dt);
+    else if (state === 'race') raceFrame(dt);
+    else if (state === 'jump') jumpFrame(dt);
+  } catch (e) { console.error(e); }
+  taps.length = 0;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
